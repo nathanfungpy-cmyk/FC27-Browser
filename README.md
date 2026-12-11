@@ -1,7 +1,9 @@
+### WARNING: THIS GAME IS IN PRE-ALPHA STAGE. PLEASE REPORT ANY BUGS AND I WILL FIX THEM IN THE NEXT UPDATE.
+
 Current Version: pre-alpha.1
 
 Developed with VS Code, Gemini, Cline
-# FC27-Browser
+# FC27 Browser Edition
 
 A 3D browser-based football game built with **TypeScript**, **Three.js**, and **Rapier3D**, with the aim being to implement smooth 60+ FPS gameplay directly in the browser.
 
@@ -51,3 +53,5 @@ A 3D browser-based football game built with **TypeScript**, **Three.js**, and **
 ## Deployment
 
 This project is deployed on [Vercel](https://vercel.com/).
+
+This is a fan-made game. Not Affiliated with EA Sports.
