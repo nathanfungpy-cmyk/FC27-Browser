@@ -50,4 +50,4 @@ A 3D browser-based football game built with **TypeScript**, **Three.js**, and **
 
 ## Deployment
 
-This project is deployed on **Vercel**.
+This project is deployed on [Vercel](https://vercel.com/).
