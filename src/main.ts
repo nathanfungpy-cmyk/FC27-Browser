@@ -22,7 +22,6 @@ const WALL_THICKNESS = 0.7;
 const CAMERA_HEIGHT = 13;
 const CAMERA_SIDELINE_OFFSET = 18;
 const CAMERA_LERP_SPEED = 3;
-const MAGNUS_K = 0.02;
 const GOAL_BANNER_MS = 2000;
 
 /* Match clock: 03:00 counting down to 00:00 in real time */
@@ -30,21 +29,32 @@ const MATCH_DURATION = 180;
 
 /* Shot power bar constants */
 const SHOT_POWER_MAX = 100;
-const SHOT_CHARGE_RATE = 50; // % per second
-const SHOT_IMPULSE_MAX = 22;
-const SHOT_LOFT_MAX = 7;
-const SHOT_CURL_SPIN = 7;
-const SHOOT_RANGE = 1.5;
+const SHOT_CHARGE_RATE = 100; // % per second
+const SHOT_IMPULSE_MAX = 42; // max shot speed (m/s)
+const SHOT_LOFT_MAX = 12; // max upward loft (m/s)
+const SHOT_IMPULSE_MIN = 16; // minimum impulse so a quick tap still kicks the ball
+const SHOOT_RANGE = 3.0; // widened so the player doesn't need to be pixel-perfect
+const SHOT_LOCKOUT_S = 2.0; // possession lockout after a shot so the ball isn't snapped back
+
+/* -------------------------------------------------------------
+   Ground pass constants
+   ------------------------------------------------------------- */
+const PASS_KICK_RANGE = 2.0; // max distance from the ball to make a ground pass
+const PASS_RANGE = 40;       // max pass distance (m)
+const PASS_SPEED_MIN = 15;    // minimum pass speed (m/s) for short passes
+const PASS_SPEED_MAX = 30;   // maximum pass speed (m/s) for long passes
+const PASS_LOFT = 0.25;      // slight lift: ground pass that stays low on the grass
+const PASS_RECAPTURE_COOLDOWN_S = 0.1; // near-zero cooldown so receiver can pick up immediately
 
 /* -------------------------------------------------------------
    Player / input constants
    ------------------------------------------------------------- */
 const PLAYER_RADIUS = 0.35;
 const PLAYER_HEIGHT = 1.6;
-const PLAYER_SPEED = 12;
-const PLAYER_SPRINT_SPEED = 17;
+const PLAYER_SPEED = 8;
+const PLAYER_SPRINT_SPEED = 12;
 const DRIBBLE_RANGE = 1.3;
-const DRIBBLE_DISTANCE = 0.75;     // ball anchors 0.75m ahead of player
+const DRIBBLE_DISTANCE = 0.9;     // ball anchors 0.9m ahead of player
 const PICKUP_COOLDOWN_S = 0.8;     // cooldown after tackle before re-pickup
 
 /* -------------------------------------------------------------
@@ -93,8 +103,8 @@ const BLUE_TEAMMATE_SEPARATION = 2.5; // min distance between teammates
 const BLUE_TEAMMATE_SEPARATION_FORCE = 4;
 const BLUE_TEAMMATE_PASS_RANGE = 12;  // pass toward player when within this range
 const BLUE_TEAMMATE_DRIBBLE_SPEED_CAP = 8;
-const BLUE_TEAMMATE_X_CLAMP = 50;     // clamp within pitch length
-const BLUE_TEAMMATE_Z_CLAMP = 32;     // clamp within pitch width
+const BLUE_TEAMMATE_X_CLAMP = HALF_LENGTH; // clamp within pitch length (white line at ±52.5 m)
+const BLUE_TEAMMATE_Z_CLAMP = HALF_WIDTH;  // clamp within pitch width (white line at ±34 m)
 
 /* -------------------------------------------------------------
    Controlled player / manual switching constants
@@ -159,8 +169,10 @@ world.createCollider(
   ballBody,
 );
 
-/* Ball spin vector (tracked per-frame; Magnus force applied each physics step) */
-const spin = new THREE.Vector3();
+/* Scratch vectors/matrix for projecting the shot power bar to screen space */
+const shotBarWorld = new THREE.Vector3();
+const shotBarScreen = new THREE.Vector3();
+const shotBarView = new THREE.Matrix4();
 
 /* Shot power state */
 let shotPower = 0;
@@ -170,6 +182,8 @@ let goalCooldown = 0;
 let dribblingOwner: 'player' | number | null = null;
 let playerPickupCooldown = 0;
 let throwInCooldown = 0;
+/* Active set-piece state: null during normal play, otherwise 'throw_in' | 'goal_kick' | 'corner_kick' */
+let setPieceState: null | 'throw_in' | 'goal_kick' | 'corner_kick' = null;
 /* Which team last touched the ball: determines goal kick vs corner kick on goal-line out-of-bounds */
 let lastTouchTeam: 'blue' | 'red' | null = null;
 
@@ -222,7 +236,6 @@ function resetBall(): void {
   ballBody.setTranslation({ x: 0, y: BALL_RADIUS, z: 0 }, true);
   ballBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
   ballBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
-  spin.set(0, 0, 0);
   dribblingOwner = null;
   ballMesh.position.set(0, BALL_RADIUS, 0);
 }
@@ -236,37 +249,181 @@ function takeShot(power: number): void {
   if (dx * dx + dz * dz > SHOOT_RANGE * SHOOT_RANGE) return;
 
   const pct = power / SHOT_POWER_MAX;
-  const impulse = pct * SHOT_IMPULSE_MAX;
+  /* Minimum impulse so a quick tap (power ≈ 0) still kicks the ball */
+  const impulse = Math.max(SHOT_IMPULSE_MIN, pct * SHOT_IMPULSE_MAX);
   const loft = pct * SHOT_LOFT_MAX;
 
   /* Forward direction from the controlled player's facing */
   const fdir = new THREE.Vector3(Math.sin(cp.yaw), 0, -Math.cos(cp.yaw));
 
-  /* Apply impulse: forward + upward loft */
+  /* Apply impulse: forward + upward loft. wakeUp = true via setLinvel second arg. */
   ballBody.setLinvel(
     new RAPIER.Vector3(fdir.x * impulse, loft, fdir.z * impulse),
     true,
   );
-
-  /* Apply curl spin from Q/E keys */
-  const curl = keys.q ? -SHOT_CURL_SPIN : keys.e ? SHOT_CURL_SPIN : 0;
-  spin.set(0, curl, 0);
-  ballBody.setAngvel(new RAPIER.Vector3(0, curl, 0), true);
   dribblingOwner = null;
+  /* Brief lockout so the kicked ball isn't immediately re-snapped by the dribbler */
+  playerPickupCooldown = SHOT_LOCKOUT_S;
+}
+
+/* -------------------------------------------------------------
+   Ground pass (F)
+   ------------------------------------------------------------- */
+function groundPass(): void {
+  const cp = getControlledPlayer();
+  if (!cp) return;
+  const tp = ballBody.translation();
+  const dx = tp.x - cp.x;
+  const dz = tp.z - cp.z;
+  const distToBall = Math.hypot(dx, dz);
+  if (distToBall > PASS_KICK_RANGE) return;
+
+  /* Facing direction of the controlled player */
+  const fdir = new THREE.Vector3(Math.sin(cp.yaw), 0, -Math.cos(cp.yaw));
+
+  /* Pick the best teammate: prefer those ahead of the passer, fall back to the
+     closest valid teammate if none are directly in front. Never pass to self. */
+  let bestIdx: number | null = null;
+  let bestAim = -Infinity;
+  let closestIdx: number | null = null;
+  let closestDist = Infinity;
+  for (let i = 0; i < blueTeammates.length; i++) {
+    /* Never pass to yourself */
+    if (controlledPlayerId !== 'starter' && controlledPlayerId === i) continue;
+    const t = blueTeammates[i];
+    const bp = t.body.translation();
+    const tdx = bp.x - cp.x;
+    const tdz = bp.z - cp.z;
+    const td = Math.hypot(tdx, tdz);
+    if (td < 0.5 || td > PASS_RANGE) continue;
+    /* Track the closest valid teammate as a fallback */
+    if (td < closestDist) {
+      closestDist = td;
+      closestIdx = i;
+    }
+    const aim = (tdx / td) * fdir.x + (tdz / td) * fdir.z; // dot with facing
+    if (aim > bestAim) {
+      bestAim = aim;
+      bestIdx = i;
+    }
+  }
+
+  /* Prefer a teammate in front; otherwise pass to the closest available teammate;
+     if no teammate exists at all, pass along the passer's facing direction. */
+  let targetIdx: number | null = null;
+  if (bestIdx !== null && bestAim > 0.25) {
+    targetIdx = bestIdx; // teammate generally in front
+  } else if (closestIdx !== null) {
+    targetIdx = closestIdx; // fallback: closest teammate
+  }
+
+  let dirX = fdir.x;
+  let dirZ = fdir.z;
+  let passDist = 0;
+  if (targetIdx !== null) {
+    const bp = blueTeammates[targetIdx].body.translation();
+    /* Direction from the BALL toward the target teammate (or lead position) */
+    const pdx = bp.x - tp.x;
+    const pdz = bp.z - tp.z;
+    passDist = Math.hypot(pdx, pdz);
+    if (passDist > 0.01) {
+      dirX = pdx / passDist;
+      dirZ = pdz / passDist;
+    }
+  }
+
+  /* Scale pass speed by distance: short passes are softer, long passes harder */
+  const speed = THREE.MathUtils.clamp(
+    passDist > 0.01 ? passDist : PASS_SPEED_MAX,
+    PASS_SPEED_MIN,
+    PASS_SPEED_MAX,
+  );
+
+  /* Rapier physics impulse: set ball velocity along the pass direction.
+     wakeUp = true via setLinvel second arg. Zero lift keeps it on the grass. */
+  ballBody.setLinvel(new RAPIER.Vector3(dirX * speed, PASS_LOFT, dirZ * speed), true);
+  ballBody.setAngvel(new RAPIER.Vector3(0, 0, 0), true);
+  lastTouchTeam = 'blue';
+  dribblingOwner = null;
+  /* Brief re-capture cooldown so the passer doesn't immediately re-trap their own pass */
+  playerPickupCooldown = PASS_RECAPTURE_COOLDOWN_S;
+  /* Stop any teammate dribble so the pass-receive logic can take over */
+  for (const t of blueTeammates) t.dribbling = false;
+
+  /* Switch active player to the receiving teammate and transfer possession.
+     Possession transfers immediately so the receiver can dribble once the ball
+     arrives; the ball keeps its pass velocity until it reaches the receiver. */
+  if (targetIdx !== null) {
+    controlledPlayerId = targetIdx;
+    dribblingOwner = targetIdx;
+    playerPickupCooldown = 0;
+  }
+}
+
+/* -------------------------------------------------------------
+   Shot power bar: player-anchored screen position
+   ------------------------------------------------------------- */
+/* Project the controlled player's world position to screen space and place
+   the shot power bar beneath them, clamped safely inside the viewport. */
+function positionShotPowerBar(): void {
+  const cp = getControlledPlayer();
+  if (!cp) {
+    shotPowerBar.style.opacity = '0';
+    return;
+  }
+
+  shotBarWorld.set(cp.x, PLAYER_HEIGHT + 0.6, cp.z);
+  camera.updateMatrixWorld();
+  shotBarView.copy(camera.matrixWorld).invert();
+  const screen = shotBarScreen
+    .copy(shotBarWorld)
+    .applyMatrix4(shotBarView)
+    .applyMatrix4(camera.projectionMatrix);
+
+  /* Behind the camera: hide the bar */
+  if (screen.z > 1 || screen.z < -1) {
+    shotPowerBar.style.opacity = '0';
+    return;
+  }
+
+  const barWidth = 300;
+  const barHeight = 18;
+  const x = (screen.x * 0.5 + 0.5) * window.innerWidth;
+  const y = (1 - (screen.y * 0.5 + 0.5)) * window.innerHeight;
+
+  /* Beneath the player on screen, clamped inside the viewport bounds */
+  const barX = Math.max(0, Math.min(window.innerWidth - barWidth, x - barWidth / 2));
+  const barY = Math.max(0, Math.min(window.innerHeight - barHeight, y + 30));
+
+  shotPowerBar.style.opacity = '1';
+  shotPowerBar.style.left = `${barX}px`;
+  shotPowerBar.style.top = `${barY}px`;
+  shotPowerBar.style.transform = 'none';
 }
 
 window.addEventListener('keydown', (e) => {
   keys[e.key.toLowerCase()] = true;
-  if (e.key === ' ') {
+
+  /* Space: start charging a shot. Ignore auto-repeat so the charge isn't reset. */
+  if (e.code === 'Space' && !e.repeat) {
     isCharging = true;
     shotPower = 0;
   }
-  if (e.key === 'f' && gameState === 'playing') {
-    triggerTackle();
+
+  /* F: ground pass when in possession or kicking range, otherwise a press tackle. */
+  if (e.code === 'KeyF' && !e.repeat && gameState === 'playing') {
+    const cp = getControlledPlayer();
+    const tp = ballBody.translation();
+    const distToBall = cp ? Math.hypot(tp.x - cp.x, tp.z - cp.z) : Infinity;
+    if (controlledHasPossession() || distToBall < PASS_KICK_RANGE) {
+      groundPass();
+    } else {
+      triggerTackle();
+    }
   }
-  if ((e.key === 'tab' || e.key === 'q') && gameState === 'playing' && switchDebounce <= 0) {
-    /* Switch only when the ball is loose or with the Red team, and only when
-       not curling a shot (Q/E double as curl while charging). */
+
+  if (e.key === 'tab' && gameState === 'playing' && switchDebounce <= 0) {
+    /* Switch only when the ball is loose or with the Red team. */
     if (!isCharging && dribblingOwner === null) {
       switchControlledPlayerToNearestBall();
     }
@@ -275,16 +432,26 @@ window.addEventListener('keydown', (e) => {
 });
 window.addEventListener('keyup', (e) => {
   keys[e.key.toLowerCase()] = false;
-  if (e.key === ' ' && isCharging && gameState === 'playing') {
+  if (e.code === 'Space' && isCharging && gameState === 'playing') {
     isCharging = false;
     takeShot(shotPower);
     shotPower = 0;
+    /* Releasing Space always resets power and hides the shooting bar */
+    shotPowerBar.style.opacity = '0';
+    shotPowerFill.style.width = '0%';
   }
 });
 
 function controlledHasPossession(): boolean {
   if (dribblingOwner === 'player') return controlledPlayerId === 'starter';
   if (typeof dribblingOwner === 'number') return dribblingOwner === controlledPlayerId;
+  /* Fallback: if the controlled player is within dribble range of the loose ball,
+     they have de facto possession and can pass/dribble instead of tackling. */
+  const cp = getControlledPlayer();
+  const tp = ballBody.translation();
+  if (cp && playerPickupCooldown <= 0 && Math.hypot(tp.x - cp.x, tp.z - cp.z) < DRIBBLE_RANGE) {
+    return true;
+  }
   return false;
 }
 
@@ -868,8 +1035,9 @@ function updateAI(dt: number): void {
     let targetZ: number;
     if (ballInRedHalf) {
       /* Press the ball when it enters the red half, clamped to the defensive zone */
-      targetX = THREE.MathUtils.clamp(tp.x, 4, HALF_LENGTH - 2);
-      targetZ = THREE.MathUtils.clamp(tp.z, -HALF_WIDTH + 2, HALF_WIDTH - 2);
+      /* Press the ball when it enters the red half, clamped to the pitch white lines */
+      targetX = THREE.MathUtils.clamp(tp.x, -HALF_LENGTH, HALF_LENGTH);
+      targetZ = THREE.MathUtils.clamp(tp.z, -HALF_WIDTH, HALF_WIDTH);
     } else {
       /* Patrol the defensive zone */
       targetZ = d.homeZ + Math.sin(gameTime * 0.75 + d.idx * 2) * 5;
@@ -896,6 +1064,7 @@ function updateAI(dt: number): void {
     const bdx = bp.x - tp.x;
     const bdz = bp.z - tp.z;
     if (
+      setPieceState === null &&
       ballInRedHalf &&
       Math.hypot(bdx, bdz) < TACKLE_RANGE &&
       d.tackleCooldown <= 0
@@ -931,14 +1100,17 @@ function updateGoalkeeper(dt: number): void {
   const alpha = 1 - Math.exp(-KEEPER_SPEED * dt);
   const nextX = THREE.MathUtils.lerp(bp.x, KEEPER_X, alpha);
   const nextZ = THREE.MathUtils.lerp(bp.z, targetZ, alpha);
+  /* Keep the goalkeeper inside the pitch white lines (±HALF_LENGTH, ±HALF_WIDTH) */
+  const { x: kx, z: kz } = clampToPitch(nextX, nextZ);
   keeper.body.setNextKinematicTranslation(
-    new RAPIER.Vector3(nextX, bp.y, nextZ),
+    new RAPIER.Vector3(kx, bp.y, kz),
   );
 
   /* Block: if the ball comes within ~2.0 m, clear it away from the goal (-X) */
   const kdx = bp.x - tp.x;
   const kdz = bp.z - tp.z;
   if (
+    setPieceState === null &&
     tp.x > 44 &&
     Math.hypot(kdx, kdz) < KEEPER_BLOCK_RANGE &&
     keeper.blockCooldown <= 0
@@ -1175,7 +1347,7 @@ function updatePossessionHUD(): void {
 }
 
 function showFullTime(): void {
-  fullTimeScoreEl.textContent = `BLUE ${blueScore} &#8212; ${redScore} RED`;
+  fullTimeScoreEl.textContent = `BLUE ${blueScore} — ${redScore} RED`;
   fullTime.style.display = 'flex';
 }
 
@@ -1210,17 +1382,15 @@ document.body.appendChild(goalBanner);
 /* Shot power bar overlay */
 const shotPowerBar = document.createElement('div');
 shotPowerBar.style.position = 'fixed';
-shotPowerBar.style.bottom = '20%';
-shotPowerBar.style.left = '50%';
-shotPowerBar.style.transform = 'translateX(-50%)';
-shotPowerBar.style.width = '300px';
-shotPowerBar.style.height = '18px';
-shotPowerBar.style.background = 'rgba(0,0,0,0.3)';
+shotPowerBar.style.width = '360px';
+shotPowerBar.style.height = '10px';
+shotPowerBar.style.background = 'rgba(0,0,0,0.35)';
 shotPowerBar.style.border = '2px solid #fff';
 shotPowerBar.style.borderRadius = '9px';
 shotPowerBar.style.overflow = 'hidden';
 shotPowerBar.style.pointerEvents = 'none';
 shotPowerBar.style.zIndex = '1000';
+/* Hidden by default: only appears while Space is held */
 shotPowerBar.style.opacity = '0';
 shotPowerBar.style.transition = 'opacity 0.2s ease';
 document.body.appendChild(shotPowerBar);
@@ -1308,6 +1478,18 @@ function updateCamera(
   camera.lookAt(lookTarget);
 }
 
+/* Clamp a world x/z position so it never leaves the pitch white lines:
+   x in [-HALF_LENGTH, +HALF_LENGTH], z in [-HALF_WIDTH, +HALF_WIDTH].
+   Positions may sit exactly on the line but never outside.
+   The ball is intentionally NOT clamped: it may cross touchlines and goal
+   lines to trigger throw-ins, goal kicks and corners. */
+function clampToPitch(x: number, z: number): { x: number; z: number } {
+  return {
+    x: THREE.MathUtils.clamp(x, -HALF_LENGTH, HALF_LENGTH),
+    z: THREE.MathUtils.clamp(z, -HALF_WIDTH, HALF_WIDTH),
+  };
+}
+
 /* -------------------------------------------------------------
    Fixed-timestep main loop
    ------------------------------------------------------------- */
@@ -1341,39 +1523,42 @@ function animate(now: number): void {
     if (keys.a || keys.arrowleft) moveX -= 1; // toward blue/left goal (-X)
     if (keys.d || keys.arrowright) moveX += 1; // toward red/right goal (+X)
 
-    let cx = cp!.x;
-    let cz = cp!.z;
-    let cyaw = cp!.yaw;
+    /* No controlled player this frame (e.g. AI takes a goal kick/corner):
+       skip controlled movement so a null player cannot be dereferenced. */
+    if (cp) {
+      let cx = cp.x;
+      let cz = cp.z;
+      let cyaw = cp.yaw;
 
-    const len = Math.sqrt(moveX * moveX + moveZ * moveZ);
-    if (len > 0 && tackleLungeTime <= 0) {
-      moveX /= len;
-      moveZ /= len;
-      const speed = keys.shift ? PLAYER_SPRINT_SPEED : PLAYER_SPEED;
-      cx += moveX * speed * dt;
-      cz += moveZ * speed * dt;
-      cyaw = Math.atan2(moveX, -moveZ);
-    }
+      const len = Math.sqrt(moveX * moveX + moveZ * moveZ);
+      if (len > 0 && tackleLungeTime <= 0) {
+        moveX /= len;
+        moveZ /= len;
+        const speed = keys.shift ? PLAYER_SPRINT_SPEED : PLAYER_SPEED;
+        cx += moveX * speed * dt;
+        cz += moveZ * speed * dt;
+        cyaw = Math.atan2(moveX, -moveZ);
+      }
 
-    /* Clamp inside the pitch */
-    const m = 2.5;
-    cx = Math.max(-HALF_LENGTH + m, Math.min(HALF_LENGTH - m, cx));
-    cz = Math.max(-HALF_WIDTH + m, Math.min(HALF_WIDTH - m, cz));
+      /* Clamp inside the pitch white lines: players may stand on the line,
+         but never outside [-HALF_LENGTH, +HALF_LENGTH] x [-HALF_WIDTH, +HALF_WIDTH]. */
+      ({ x: cx, z: cz } = clampToPitch(cx, cz));
 
-    /* Apply back to the controlled player */
-    if (isStarter) {
-      playerPos.set(cx, PLAYER_HEIGHT / 2, cz);
-      playerYaw = cyaw;
-      playerBody.setTranslation({ x: cx, y: PLAYER_HEIGHT / 2, z: cz }, true);
-      playerMesh.position.set(playerPos.x, PLAYER_HEIGHT / 2, playerPos.z);
-      playerMesh.rotation.y = playerYaw;
-    } else {
-      const t = blueTeammates[controlledPlayerId as number];
-      t.body.setNextKinematicTranslation(
-        new RAPIER.Vector3(cx, PLAYER_HEIGHT / 2, cz),
-      );
-      t.mesh.position.set(cx, PLAYER_HEIGHT / 2, cz);
-      t.mesh.rotation.y = cyaw;
+      /* Apply back to the controlled player */
+      if (isStarter) {
+        playerPos.set(cx, PLAYER_HEIGHT / 2, cz);
+        playerYaw = cyaw;
+        playerBody.setTranslation({ x: cx, y: PLAYER_HEIGHT / 2, z: cz }, true);
+        playerMesh.position.set(playerPos.x, PLAYER_HEIGHT / 2, playerPos.z);
+        playerMesh.rotation.y = playerYaw;
+      } else {
+        const t = blueTeammates[controlledPlayerId as number];
+        t.body.setNextKinematicTranslation(
+          new RAPIER.Vector3(cx, PLAYER_HEIGHT / 2, cz),
+        );
+        t.mesh.position.set(cx, PLAYER_HEIGHT / 2, cz);
+        t.mesh.rotation.y = cyaw;
+      }
     }
   }
 
@@ -1387,9 +1572,11 @@ function animate(now: number): void {
     /* Possession / sticky dribbling + rolling resistance, applied each fixed 60 Hz step */
     const vel = ballBody.linvel();
 
-    /* Pickup: the controlled Blue player approaches the loose ball */
+    /* Pickup: the controlled Blue player approaches the loose ball.
+       Suppressed during set pieces so the AI kick isn't immediately re-trapped. */
     const cp = getControlledPlayer();
     if (
+      setPieceState === null &&
       dribblingOwner === null &&
       playerPickupCooldown <= 0 &&
       cp &&
@@ -1409,41 +1596,42 @@ function animate(now: number): void {
       ballBody.setTranslation({ x: targetX, y: BALL_RADIUS, z: targetZ }, true);
       ballBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
       ballBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
-      spin.set(0, 0, 0);
     } else if (typeof dribblingOwner === 'number') {
-      /* Anchor the ball ~0.75m ahead of the dribbling teammate's facing */
+      /* Anchor the ball ahead of the dribbling teammate's facing once it's close.
+         Until then, let the pass velocity carry the ball to the receiver. */
       const t = blueTeammates[dribblingOwner];
       const bp = t.body.translation();
-      const fdir = new THREE.Vector3(
-        Math.sin(t.mesh.rotation.y),
-        0,
-        -Math.cos(t.mesh.rotation.y),
-      );
-      ballBody.setTranslation(
-        {
-          x: bp.x + fdir.x * DRIBBLE_DISTANCE,
-          y: BALL_RADIUS,
-          z: bp.z + fdir.z * DRIBBLE_DISTANCE,
-        },
-        true,
-      );
-      ballBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
-      ballBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
-      spin.set(0, 0, 0);
+      const distToBall = Math.hypot(tp.x - bp.x, tp.z - bp.z);
+
+      if (distToBall < DRIBBLE_DISTANCE * 4) {
+        const fdir = new THREE.Vector3(
+          Math.sin(t.mesh.rotation.y),
+          0,
+          -Math.cos(t.mesh.rotation.y),
+        );
+        ballBody.setTranslation(
+          {
+            x: bp.x + fdir.x * DRIBBLE_DISTANCE,
+            y: BALL_RADIUS,
+            z: bp.z + fdir.z * DRIBBLE_DISTANCE,
+          },
+          true,
+        );
+        ballBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
+        ballBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
+      }
+      /* Otherwise the ball continues with its pass velocity toward the receiver */
     } else {
-      /* Loose ball: apply Magnus force + rolling resistance */
+      /* Loose ball: rolling resistance only (no curl/spin) */
       ballBody.resetForces(true);
-      const magnus = new THREE.Vector3(spin.x, spin.y, spin.z)
-        .cross(new THREE.Vector3(vel.x, vel.y, vel.z))
-        .multiplyScalar(MAGNUS_K);
 
       /* Rolling resistance: slow the ball on the grass */
-      const rollingResistance = 0.5;
+      const rollingResistance = 0.15;
       ballBody.addForce(
         new RAPIER.Vector3(
-          magnus.x - vel.x * rollingResistance,
-          magnus.y,
-          magnus.z - vel.z * rollingResistance,
+          -vel.x * rollingResistance,
+          0,
+          -vel.z * rollingResistance,
         ),
         true,
       );
@@ -1496,9 +1684,9 @@ function animate(now: number): void {
         }
       }
 
-      /* Keep the starter pinned at its last controlled position */
-      playerPos.x = Math.max(-HALF_LENGTH + 2.5, Math.min(HALF_LENGTH - 2.5, playerPos.x));
-      playerPos.z = Math.max(-HALF_WIDTH + 2.5, Math.min(HALF_WIDTH - 2.5, playerPos.z));
+      /* Keep the starter pinned at its last controlled position, inside the pitch white lines */
+      playerPos.x = THREE.MathUtils.clamp(playerPos.x, -HALF_LENGTH, HALF_LENGTH);
+      playerPos.z = THREE.MathUtils.clamp(playerPos.z, -HALF_WIDTH, HALF_WIDTH);
       playerBody.setTranslation({ x: playerPos.x, y: PLAYER_HEIGHT / 2, z: playerPos.z }, true);
     }
 
@@ -1593,20 +1781,25 @@ function animate(now: number): void {
           }
         }
 
-        /* Move teammate toward target */
+        /* Move teammate toward target, clamped to the pitch white lines */
         const dx = targetX + sepX - bp.x;
         const dz = targetZ + sepZ - bp.z;
         const dist = Math.hypot(dx, dz);
         const moveDist = BLUE_TEAMMATE_SPEED * FIXED_DT;
+        let nx = bp.x;
+        let nz = bp.z;
         if (dist > moveDist) {
           const scale = moveDist / dist;
-          t.body.setNextKinematicTranslation(
-            new RAPIER.Vector3(bp.x + dx * scale, bp.y, bp.z + dz * scale),
-          );
-          t.mesh.rotation.y = Math.atan2(dx, -dz);
+          nx = bp.x + dx * scale;
+          nz = bp.z + dz * scale;
         } else if (dist > 0.01) {
+          nx = targetX + sepX;
+          nz = targetZ + sepZ;
+        }
+        ({ x: nx, z: nz } = clampToPitch(nx, nz));
+        if (dist > 0.01) {
           t.body.setNextKinematicTranslation(
-            new RAPIER.Vector3(targetX + sepX, bp.y, targetZ + sepZ),
+            new RAPIER.Vector3(nx, bp.y, nz),
           );
           t.mesh.rotation.y = Math.atan2(dx, -dz);
         }
@@ -1633,7 +1826,7 @@ function animate(now: number): void {
         showGoalBanner();
         goalCooldown = GOAL_BANNER_MS / 1000;
         resetToKickoff();
-      } else if (Math.abs(tp.x) > HALF_LENGTH) {
+      } else if (Math.abs(tp.x) > HALF_LENGTH && throwInCooldown <= 0) {
         /* Ball went past a goal line outside the 7.32 m goal mouth.
            Goal kick: attacking team last touched. Corner kick: defending team last touched. */
         const signX = tp.x >= 0 ? 1 : -1; // +1 = Red goal line (+X), -1 = Blue goal line (-X)
@@ -1649,7 +1842,6 @@ function animate(now: number): void {
           ballBody.setTranslation({ x: placeX, y: BALL_RADIUS, z: placeZ }, true);
           ballBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
           ballBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
-          spin.set(0, 0, 0);
           throwInBanner.textContent = 'GOAL KICK';
           showThrowInBanner();
           throwInCooldown = THROW_IN_BANNER_MS / 1000;
@@ -1665,9 +1857,12 @@ function animate(now: number): void {
             playerMesh.position.set(playerPos.x, PLAYER_HEIGHT / 2, playerPos.z);
             playerMesh.rotation.y = playerYaw;
           } else {
-            /* Red defends: Red AI clears it upfield */
+            /* Red defends: Red AI takes the goal kick */
             dribblingOwner = null;
             controlledPlayerId = null;
+            setPieceState = 'goal_kick';
+            /* Clear the ball away from the Red goal (+X) toward the field (-X) */
+            ballBody.setLinvel(new RAPIER.Vector3(-KEEPER_CLEAR_SPEED, 3, 0), true);
           }
         } else {
           /* ---------------- CORNER KICK ---------------- */
@@ -1676,7 +1871,6 @@ function animate(now: number): void {
           ballBody.setTranslation({ x: placeX, y: BALL_RADIUS, z: placeZ }, true);
           ballBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
           ballBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
-          spin.set(0, 0, 0);
           throwInBanner.textContent = 'CORNER KICK';
           showThrowInBanner();
           throwInCooldown = THROW_IN_BANNER_MS / 1000;
@@ -1698,6 +1892,14 @@ function animate(now: number): void {
             /* Blue put it over their own goal -> CORNER for Red (AI takes it) */
             dribblingOwner = null;
             controlledPlayerId = null;
+            setPieceState = 'corner_kick';
+            /* Red AI corner kick: kick the ball into play from the corner */
+            const cornerKickDirX = -signX; // away from goal line, into the field
+            const cornerKickDirZ = -Math.sign(tp.z) * 0.5; // slightly toward center
+            ballBody.setLinvel(
+              new RAPIER.Vector3(cornerKickDirX * 14, 4, cornerKickDirZ * 8),
+              true,
+            );
           }
         }
       } else if (Math.abs(tp.z) > BALL_IN_PLAY_Z && Math.abs(tp.x) <= HALF_LENGTH && throwInCooldown <= 0) {
@@ -1709,14 +1911,25 @@ function animate(now: number): void {
         ballBody.setTranslation({ x: placeX, y: BALL_RADIUS, z: placeZ }, true);
         ballBody.setLinvel({ x: 0, y: 0, z: 0 }, true);
         ballBody.setAngvel({ x: 0, y: 0, z: 0 }, true);
-        spin.set(0, 0, 0);
-        dribblingOwner = 'player';
-        controlledPlayerId = 'starter';
-        playerPickupCooldown = 0;
-        playerPos.set(placeX, PLAYER_HEIGHT / 2, playerBehindZ);
-        playerYaw = signZ > 0 ? 0 : Math.PI;
-        playerMesh.position.set(playerPos.x, PLAYER_HEIGHT / 2, playerPos.z);
-        playerMesh.rotation.y = playerYaw;
+        setPieceState = 'throw_in';
+        /* Throw-in goes to the team that did NOT touch the ball last */
+        const blueGetsThrowIn = lastTouchTeam !== 'red';
+        if (blueGetsThrowIn) {
+            dribblingOwner = 'player';
+            controlledPlayerId = 'starter';
+            playerPickupCooldown = 0;
+            playerPos.set(placeX, PLAYER_HEIGHT / 2, playerBehindZ);
+            playerYaw = signZ > 0 ? 0 : Math.PI;
+            playerMesh.position.set(playerPos.x, PLAYER_HEIGHT / 2, playerPos.z);
+            playerMesh.rotation.y = playerYaw;
+        } else {
+            /* Red AI throw-in: throw the ball back into play */
+            dribblingOwner = null;
+            controlledPlayerId = null;
+            playerPickupCooldown = 0;
+            const throwDirZ = -signZ; // away from touchline, into the field
+            ballBody.setLinvel(new RAPIER.Vector3(0, 2, throwDirZ * 10), true);
+        }
         throwInBanner.textContent = 'THROW-IN';
         showThrowInBanner();
         throwInCooldown = THROW_IN_BANNER_MS / 1000;
@@ -1739,9 +1952,13 @@ function animate(now: number): void {
   const btp = ballBody.translation();
   ballMesh.position.set(btp.x, btp.y, btp.z);
 
-  /* Camera follows the controlled Blue player */
+  /* Camera follows the controlled Blue player; falls back to the ball when no player is controlled */
   const cp = getControlledPlayer();
-  updateCamera(dt, cp!.x, cp!.z, btp.x, btp.z);
+  if (cp) {
+    updateCamera(dt, cp.x, cp.z, btp.x, btp.z);
+  } else {
+    updateCamera(dt, btp.x, btp.z, btp.x, btp.z);
+  }
 
   /* Ground ring under the active Blue player (y = 0.04, depthWrite: false) */
   if (cp) {
@@ -1767,6 +1984,11 @@ function animate(now: number): void {
     throwInCooldown -= dt;
     if (throwInCooldown <= 0) {
       throwInBanner.style.opacity = '0';
+      if (setPieceState !== null) {
+        setPieceState = null;
+        /* Restore player control after the set piece ends */
+        switchControlledPlayerToNearestBall();
+      }
     }
   }
 
@@ -1778,12 +2000,15 @@ function animate(now: number): void {
     playerPickupCooldown -= dt;
   }
 
-  /* Update shot power bar UI */
+  /* Update shot power bar UI: hidden by default, visible only while Space is held,
+     and anchored beneath the controlled player on screen. */
   if (isCharging) {
     shotPower = Math.min(SHOT_POWER_MAX, shotPower + SHOT_CHARGE_RATE * dt);
     shotPowerBar.style.opacity = '1';
     shotPowerFill.style.width = `${(shotPower / SHOT_POWER_MAX) * 100}%`;
-  } else if (shotPowerBar.style.opacity === '1' && shotPower > 0) {
+    positionShotPowerBar();
+  } else {
+    shotPower = 0;
     shotPowerBar.style.opacity = '0';
     shotPowerFill.style.width = '0%';
   }
@@ -1800,9 +2025,12 @@ function animate(now: number): void {
 }
 
 window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  camera.aspect = width / height;
   camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setSize(width, height);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 });
 
 animate(performance.now());

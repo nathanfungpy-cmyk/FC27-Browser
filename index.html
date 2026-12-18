@@ -5,6 +5,27 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>fc27-browser</title>
+    <style>
+      /* Keep the game viewport-locked: no scrollbars, no default margins */
+      html,
+      body {
+        height: 100%;
+        overflow: hidden;
+        margin: 0;
+        padding: 0;
+        background: #0b1a24;
+      }
+      body {
+        touch-action: none;
+        overscroll-behavior: none;
+      }
+      /* The Three.js canvas fills the whole viewport */
+      canvas {
+        display: block; /* removes the inline baseline gap that causes scrollbars */
+        width: 100%;
+        height: 100%;
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>
