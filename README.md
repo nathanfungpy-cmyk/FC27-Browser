@@ -1,11 +1,18 @@
 ### WARNING: THIS GAME IS IN PRE-ALPHA STAGE. PLEASE REPORT ANY BUGS AND I WILL FIX THEM IN THE NEXT UPDATE.
 
-Current Version: pre-alpha.1
+Current Version: pre-alpha.2
 
 Developed with VS Code, Gemini, Cline
 # FC27 Browser Edition
 
 A 3D browser-based football game built with **TypeScript**, **Three.js**, and **Rapier3D**, with the aim being to implement smooth 60+ FPS gameplay directly in the browser.
+
+## Recent Fixes
+
+- Fixed shooting
+- Fixed passing
+- Fixed minor display and formatting issues
+- Fixed set pieces
 
 ## Features
 
